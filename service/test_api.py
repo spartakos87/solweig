@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import rasterio
+import shapely
 import solweig
 from fastapi.testclient import TestClient
 from pyproj import Transformer
@@ -17,7 +18,7 @@ from starlette.datastructures import State
 from .main import _prepare, app
 
 
-def _test_surface(directory: Path) -> Path:
+def _test_surface(directory: Path, origin=(476800, 4206250)) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "dsm.tif"
     dsm = np.full((80, 80), 50, dtype="float32")
@@ -33,7 +34,7 @@ def _test_surface(directory: Path) -> Path:
         count=1,
         dtype="float32",
         crs="EPSG:2100",
-        transform=from_origin(476800, 4206250, 5, 5),
+        transform=from_origin(*origin, 5, 5),
         nodata=-9999,
     ) as dataset:
         dataset.write(dsm, 1)
@@ -261,3 +262,93 @@ def test_variable_batch_lengths_keep_every_id(client, batch):
         data = response.json()
         assert data["runs"] == 1
         assert [p["id"] for p in data["points"]] == [str(i) for i in range(n)]
+
+
+@pytest.fixture
+def road_batch():
+    return json.loads(Path(__file__).with_name("roads-example.json").read_text())
+
+
+def test_road_means_match_independent_cell_intersections(client, road_batch, tmp_path):
+    road = road_batch["roads"][0]
+    road_batch["roads"] = [road, {**road, "coordinates": road["coordinates"][::-1]}]
+    result = client.post("/v1/roads", json=road_batch).json()
+    assert result["timestamp"] == "2026-07-15T14:00:00+03:00"
+    assert result["timestamp_utc"] == road_batch["timestamp"] and result["runs"] == 1
+    surface = app.state.model.surface
+    weather = solweig.Weather(
+        datetime=datetime(2026, 7, 15, 14), ta=32.4, rh=45, global_rad=820, ws=2, timestep_minutes=5
+    )
+    location = solweig.Location.from_surface(surface, utc_offset=3)
+    summary = solweig.calculate(surface, [weather], location, output_dir=tmp_path)
+    project = Transformer.from_crs(4326, 2100, always_xy=True).transform
+    line = shapely.LineString([project(*pair) for pair in road["coordinates"]])
+    rows, cols = np.indices(surface.dsm.shape)
+    x, y = 476800 + 5 * cols, 4206250 - 5 * rows
+    weights = shapely.length(shapely.intersection(line, shapely.box(x, y - 5, x + 5, y)))
+    use = weights > 0
+    for feature in result["features"]:
+        props = feature["properties"]
+        assert props["status"] == "ok" and props["cell_count"] == use.sum()
+        assert props["coverage_fraction"] == pytest.approx(1.0)
+        for field, grid in (("tmrt_c", summary.tmrt_mean), ("utci_c", summary.utci_mean)):
+            expected = np.average(grid[use], weights=weights[use])
+            assert props[field] == pytest.approx(expected, abs=1e-4)
+
+
+def test_road_wkt_and_partial_coverage(client, road_batch):
+    road = road_batch["roads"][0]
+    wkt = ", ".join(f"{lon} {lat}" for lon, lat in road["coordinates"])
+    legacy = {"Shape": f"LINESTRING ({wkt})", "Mean_Summer": road["temperature"], "Mean_humidity": road["humidity"]}
+    clipped = {**road, "coordinates": [road["coordinates"][0], [23.73, 38.0054]]}
+    road_batch["roads"] = [road, legacy, clipped]
+    first, second, third = client.post("/v1/roads", json=road_batch).json()["features"]
+    assert first == second
+    assert third["properties"]["status"] == "partial"
+    assert 0 < third["properties"]["coverage_fraction"] < 1
+    bad = {**road, "coordinates": [road["coordinates"][0]]}
+    assert client.post("/v1/roads/geometry", json=[bad]).status_code == 422
+
+
+def test_two_city_batches_and_wrong_dsm(tmp_path, monkeypatch, batch, road_batch):
+    # Synthetic grids around the two sets of example coordinates, not city-wide surveys.
+    monkeypatch.setattr(app, "state", State())
+    _test_surface(tmp_path / "athens")
+    _test_surface(tmp_path / "thessaloniki", origin=(410260, 4498250))
+    monkeypatch.setenv("SOLWEIG_DATA", str(tmp_path))
+    monkeypatch.setenv("SOLWEIG_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("SOLWEIG_NO_GPU", "1")
+    monkeypatch.setenv("SOLWEIG_DEMO", "0")
+    monkeypatch.setenv("SOLWEIG_GEOMETRY_ONLY", "0")
+    athens = road_batch["roads"][0]
+    north: dict = {"coordinates": [[22.943, 40.631], [22.944, 40.6313]], "temperature": 30, "humidity": 55}
+    road_batch["roads"] = [athens, north]
+    batch["points"] = []
+    with TestClient(app) as session:
+        assert [s["city"] for s in session.get("/v1/cities").json()["cities"]] == ["athens", "thessaloniki"]
+        assert session.post("/v1/roads", json=road_batch).status_code == 422
+        mixed = session.post("/v1/roads", json={**road_batch, "city": "athens"}).json()
+        outside = mixed["features"][1]["properties"]
+        assert outside["status"] == "outside_dsm" and outside["tmrt_c"] is None and outside["utci_c"] is None
+        assert mixed["runs"] == 1
+        for city, road, count in (("athens", athens, 200), ("thessaloniki", north, 800)):
+            lon, lat = road["coordinates"][0]
+            points = [
+                {
+                    "lon": lon + i * 1e-6,
+                    "lat": lat,
+                    "temperature_c": road["temperature"],
+                    "humidity_pct": road["humidity"],
+                }
+                for i in range(count)
+            ]
+            result = session.post("/v1/points", json={**batch, "points": points, "city": city}).json()
+            assert result["city"] == city and result["runs"] == 1
+            assert [r["lon"] for r in result["points"]] == [p["lon"] for p in points]
+            assert all(p["status"] == "ok" for p in result["points"])
+            batch["points"].extend(points)
+            lines = session.post("/v1/roads", json={**road_batch, "city": city, "roads": [road]}).json()
+            assert lines["city"] == city and lines["features"][0]["properties"]["status"] == "ok"
+        assert session.post("/v1/points", json=batch).status_code == 422
+        error = session.post("/v1/points", json={**batch, "city": "athens"})
+        assert error.status_code == 422 and "points[200]" in error.json()["detail"]

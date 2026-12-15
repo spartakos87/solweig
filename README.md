@@ -2,7 +2,7 @@
 
 ## Docker & REST API
 
-**Οδηγίες για το fork `spartakos87/solweig`** · [JSON δρόμων](service/roads-example.json) · [JSON σημείων](service/example.json) · [Παράμετροι και μονάδες](#units-and-time) · [Πηγές GeoTIFF](#geotiff-sources) · [Πολλές πόλεις](#multiple-cities)
+**Οδηγίες για το fork `spartakos87/solweig`** · [JSON δρόμων](service/roads-example.json) · [JSON σημείων](service/example.json) · [Παράμετροι και μονάδες](#units-and-time) · [Πηγές GeoTIFF](#geotiff-sources) · [Πολλές πόλεις](#multiple-cities) · [200 Αθήνα + 800 Θεσσαλονίκη](#mixed-city-batches)
 
 Η υπηρεσία FastAPI διαβάζει γραμμές δρόμων ως λίστες συντεταγμένων ή μεμονωμένα σημεία. Δεν απαιτείται σταθερός αριθμός εγγραφών. Για παράδειγμα, ένα αίτημα μπορεί να έχει 14.000 δρόμους και το επόμενο 18.500. Δεν χρειάζεται να χωρίσεις τις γραμμές σε κορυφές.
 
@@ -13,14 +13,16 @@
 Χρειάζεσαι Git και Docker με Compose v2 (π.χ. Docker Desktop σε macOS/Windows). Οι παρακάτω εντολές είναι για Terminal σε Mac ή Linux. Το `pip install solweig` μόνο του **δεν** εγκαθιστά αυτό το API.
 
 ```bash
-git clone --depth 1 --branch feature/multipoint-fastapi https://github.com/spartakos87/solweig.git
+git clone --branch main https://github.com/spartakos87/solweig.git
 cd solweig
 mkdir -p site-data
 SOLWEIG_DEMO=1 docker compose up --build -d
 docker compose logs -f api
 ```
 
-Αν έχεις ήδη το repository: `git fetch origin`, `git switch feature/multipoint-fastapi`, `git pull --ff-only`. Σε PowerShell εκτέλεσε `$env:SOLWEIG_DEMO="1"` και μετά `docker compose up --build -d`. Για επαναφορά σε πραγματικά δεδομένα βάλε `$env:SOLWEIG_DEMO="0"`.
+Αν έχεις ήδη το fork, ενημέρωσε το `main` με `git fetch origin`, `git switch main`, `git pull --ff-only origin main` και ξανατρέξε το Compose με `--build`. Αν είχες κατεβάσει **μόνο** το προηγούμενο branch με `--depth 1`, εκτέλεσε πρώτα `git remote set-branches --add origin main`.
+
+Σε PowerShell εκτέλεσε `$env:SOLWEIG_DEMO="1"` και μετά `docker compose up --build -d`. Για επαναφορά σε πραγματικά δεδομένα βάλε `$env:SOLWEIG_DEMO="0"` και `$env:SOLWEIG_GEOMETRY_ONLY="0"` πριν ξανατρέξεις το Compose.
 
 Περίμενε το `Application startup complete`. Η πρώτη εκκίνηση προετοιμάζει σκιάσεις και γεωμετρία. Με Ctrl+C σταματάς την παρακολούθηση των logs, όχι την υπηρεσία.
 
@@ -76,7 +78,7 @@ curl -fsS http://127.0.0.1:8000/v1/roads \
 | `humidity` | Σχετική υγρασία σε %, 0–100. Το 55% γράφεται `55`, όχι `0.55`. |
 | `length_m`, `tmrt_c`, `utci_c` | Γεωδαιτικό μήκος σε m, μέση θερμοκρασία ακτινοβολίας σε °C, UTCI σε °C. |
 
-**Ώρα:** Το `2026-07-15T11:00:00Z` αντιστοιχεί στο `2026-07-15T14:00:00+03:00` στην Αθήνα. Τον χειμώνα, `2026-01-15T11:00:00Z` σημαίνει `2026-01-15T13:00:00+02:00`. Η υπηρεσία μετατρέπει τη χρονική στιγμή σε `Europe/Athens` πριν καλέσει το μοντέλο. Στο πρώτο παράδειγμα με διάστημα 5 λεπτών, χρησιμοποιεί θέση ήλιου στις 13:57:30 τοπική ώρα. Στείλε ξεχωριστό αίτημα ανά χρονικό διάστημα.
+**Ώρα:** Το `2026-07-15T11:00:00Z` αντιστοιχεί στο `2026-07-15T14:00:00+03:00` στην Αθήνα και στη Θεσσαλονίκη. Τον χειμώνα, `2026-01-15T11:00:00Z` σημαίνει `2026-01-15T13:00:00+02:00`. Η υπηρεσία μετατρέπει τη χρονική στιγμή στη [ζώνη της επιλεγμένης περιοχής](#multiple-cities) πριν καλέσει το μοντέλο. Στο πρώτο παράδειγμα με διάστημα 5 λεπτών, χρησιμοποιεί θέση ήλιου στις 13:57:30 τοπική ώρα. Στείλε ξεχωριστό αίτημα ανά χρονικό διάστημα.
 
 **Προσοχή στις μετρήσεις:** Αν το `Mean_Summer` είναι δορυφορική θερμοκρασία επιφάνειας (LST) ή θερμοκρασία ασφάλτου, **μην** το δηλώσεις ως θερμοκρασία αέρα. Δώσε πραγματική θερμοκρασία αέρα στο `temperature`. Οι εποχικοί μέσοι όροι αέρα/υγρασίας με καιρό μιας συγκεκριμένης ώρας περιγράφουν υποθετικό σενάριο, όχι παρατήρηση εκείνης της ώρας.
 
@@ -159,6 +161,85 @@ curl -fsS http://127.0.0.1:8000/v1/cities
 - Οι φάκελοι ανιχνεύονται κατά την εκκίνηση. Αλλάζεις πόλη με το επόμενο request χωρίς restart. Μετά από προσθήκη ή αλλαγή αρχείων, κάνε επανεκκίνηση. Η υπηρεσία κρατά στη RAM ένα μοντέλο και στον δίσκο ξεχωριστή cache ανά πόλη. Η πρώτη χρήση κάθε περιοχής μπορεί να καθυστερήσει.
 - Σε λειτουργία demo είναι διαθέσιμο **μόνο** το `athens-demo`. Τα πραγματικά TIFF και το demo δεν συνδυάζονται.
 
+### Mixed city batches
+
+**Έχω 1.000 εγγραφές, 200 από Αθήνα και 800 από Θεσσαλονίκη. Τι στέλνω;** Δύο διαδοχικά HTTP αιτήματα στο ίδιο endpoint, όχι ένα ανά εγγραφή. Η σειρά των εγγραφών στη βάση δεν έχει σημασία. Πρώτα έλεγξε στο `GET /v1/cities` ότι υπάρχουν και οι δύο περιοχές. Με πολλές περιοχές το `/health` μπορεί να δείχνει `city: null` μέχρι την πρώτη προσομοίωση.
+
+| Αίτημα | Πεδίο δίπλα στο `timestamp` | Περιεχόμενο του `points` ή του `roads` | Αρχείο επιφάνειας |
+| --- | --- | --- | --- |
+| 1 | `"city": "athens"` | Οι 200 εγγραφές της Αθήνας | `site-data/athens/dsm.tif` |
+| 2 | `"city": "thessaloniki"` | Οι 800 εγγραφές της Θεσσαλονίκης | `site-data/thessaloniki/dsm.tif` |
+
+Το API **δεν αναγνωρίζει αυτόματα την πόλη από τις συντεταγμένες**. Αν δεν υπάρχει πεδίο πόλης στη βάση, αντιστοίχισε πρώτα κάθε εγγραφή στην περιοχή που καλύπτει το αντίστοιχο DSM, π.χ. με χωρική σύνδεση (spatial join) στο GIS. Έλεγξε χωριστά τις εγγραφές εκτός κάλυψης ή σε επικαλυπτόμενες περιοχές. Μη χωρίζεις τη λίστα με βάση τη θέση της εγγραφής.
+
+- Χωρίς `city` όταν υπάρχουν πολλά DSM ή με άγνωστο `city`: HTTP 422.
+- Αν στείλεις και τις 1.000 εγγραφές με `"city": "athens"` στο `/v1/points`, ένα μόνο σημείο εκτός DSM ή σε κελί NoData απορρίπτει **όλο** το αίτημα με 422.
+- Στο `/v1/roads` οι δρόμοι εντελώς εκτός του επιλεγμένου DSM επιστρέφουν `properties.status: "outside_dsm"` και `null` σε Tmrt/UTCI. Για μερική κάλυψη έλεγξε και το `tmrt_fraction`. Δεν γίνεται αναζήτηση σε άλλο DSM.
+
+**Παράδειγμα Python 3.10+ χωρίς επιπλέον πακέτα.** Η παρακάτω συνάρτηση δέχεται μία ανακατεμένη λίστα, ομαδοποιεί **στον client**, στέλνει ένα αίτημα ανά περιοχή και επαναφέρει τα αποτελέσματα στην αρχική σειρά. Το `city` κάθε εγγραφής χρησιμοποιείται μόνο για την ομαδοποίηση. Οι τιμές καιρού είναι ενδεικτικές· άλλαξέ τες ανά περιοχή και χρονικό διάστημα. Χρειάζεσαι δικά σου DSM που να καλύπτουν τις συντεταγμένες, όχι `SOLWEIG_DEMO=1`.
+
+```python
+import json
+from collections import defaultdict
+from urllib.request import Request, urlopen
+
+weather = {
+    "athens": {"global_rad_w_m2": 820, "wind_speed_m_s": 2.0},
+    "thessaloniki": {"global_rad_w_m2": 760, "wind_speed_m_s": 2.5},
+}
+
+def send_by_city(rows, kind="points"):
+    result_key = {"points": "points", "roads": "features"}[kind]
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        item = row.copy()
+        city = item.pop("city")
+        if city not in weather:
+            raise ValueError(f"Missing weather for {city}")
+        groups[city].append((i, item))
+
+    ordered = [None] * len(rows)
+    for city, group in groups.items():
+        payload = {
+            "city": city,
+            "timestamp": "2026-07-15T11:00:00Z",
+            "interval_minutes": 5,
+            **weather[city],
+            kind: [item for _, item in group],
+        }
+        req = Request(f"http://127.0.0.1:8000/v1/{kind}",
+                      data=json.dumps(payload, allow_nan=False).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=600) as response:
+            results = json.load(response)[result_key]
+        for (i, _), result in zip(group, results, strict=True):
+            ordered[i] = result
+    return ordered
+
+points = [
+    {"city": "athens", "lon": 23.73865386, "lat": 38.00540925, "temperature_c": 32.4, "humidity_pct": 45},
+    {"city": "thessaloniki", "lon": 22.943, "lat": 40.631, "temperature_c": 30, "humidity_pct": 55},
+]
+for p in send_by_city(points):
+    print(p["status"], p["tmrt_c"], p["utci_c"])
+```
+
+Για **δρόμους** κράτησε την ίδια συνάρτηση και χρησιμοποίησε `coordinates`, `temperature`, `humidity`. Κάθε γραμμή είναι μία εγγραφή, ανεξάρτητα από το πλήθος των κορυφών της:
+
+```python
+roads = [
+    {"city": "athens", "coordinates": [[23.73865386, 38.00540925], [23.73946642, 38.00432952]],
+     "temperature": 32.4, "humidity": 45},
+    {"city": "thessaloniki", "coordinates": [[22.943, 40.631], [22.944, 40.6313]],
+     "temperature": 30, "humidity": 55},
+]
+geojson = {"type": "FeatureCollection", "features": send_by_city(roads, kind="roads")}
+with open("roads.geojson", "w", encoding="utf-8") as f:
+    json.dump(geojson, f, ensure_ascii=False)
+```
+
+Αντικατάστησε τις δύο ενδεικτικές εγγραφές με τη λίστα σου. Τα 200/800 δεν είναι όρια. **Δύο HTTP αιτήματα δεν σημαίνουν απαραίτητα δύο εκτελέσεις του SOLWEIG.** Το πεδίο `runs` μετρά τις εκτελέσεις ανά απόκριση. Για πολλές διαφορετικές μετρήσεις προσάρμοσε το timeout και το μέγεθος παρτίδας.
+
 ### Ερμηνεία αποτελεσμάτων και μεγάλες λίστες
 
 Το `POST /v1/roads` επιστρέφει GeoJSON FeatureCollection στην αρχική σειρά. Το μοντέλο υπολογίζει τιμές στα κελιά που διασχίζει η γραμμή. Για κάθε τμήμα του δρόμου, οι μέσοι όροι Tmrt/UTCI σταθμίζονται με το μήκος μέσα στο κάθε κελί. Υπολογίζεται πρώτα το UTCI ανά κελί και έπειτα ο μέσος όρος. Η γραμμή είναι άξονας δρόμου, όχι πολυγωνική επιφάνεια ή ξεχωριστά πεζοδρόμια.
@@ -179,7 +260,7 @@ curl -fsS http://127.0.0.1:8000/v1/cities
 
 Τα δύο GeoTIFF χρησιμοποιούν τον πλησιέστερο αισθητήρα ανά κελί και χρειάζονται διαφορετικά pixel εισόδου. Δεν αποτελούν ενιαία φυσική προσομοίωση χωρικά μεταβαλλόμενου καιρού.
 
-Για ελέγχους μέσα στην εικόνα: `docker build --target test -t solweig-api-test .`. Οι αρχικές οδηγίες της βιβλιοθήκης ακολουθούν παρακάτω.
+Για ελέγχους μέσα στην εικόνα: `docker build --target test -t solweig-api-test .`. Οι [δοκιμές του API](service/test_api.py) χρησιμοποιούν το μικρό δείγμα της Αθήνας και συνθετικά raster, όχι πλήρη δεδομένα των δύο πόλεων. Οι παρακάτω αρχικές οδηγίες αφορούν τη βιβλιοθήκη SOLWEIG και όχι την εκκίνηση της υπηρεσίας του fork.
 
 ---
 
