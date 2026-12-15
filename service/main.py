@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 import rasterio
@@ -18,7 +20,7 @@ import solweig
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from rasterio.io import MemoryFile
 from rasterio.transform import Affine
 from solweig.points import Observation, ObservationError, PointModel, SnapshotSolver
@@ -58,6 +60,7 @@ Sensors = Annotated[list[Sensor], Field(min_length=1, max_length=MAX_POINTS, exa
 
 
 class SnapshotInput(Input):
+    city: str | None = Field(default=None, description="Site ID from GET /v1/cities; required for multiple sites")
     timestamp: AwareDatetime = Field(description="End of interval, ISO 8601 timestamp with Z or explicit UTC offset")
     interval_minutes: float = Field(default=1, ge=1, le=1440, strict=True)
     global_rad_w_m2: float = Field(ge=0, le=2000, strict=True, description="Global horizontal irradiance, W/m²")
@@ -68,11 +71,11 @@ class SnapshotInput(Input):
 
     @field_validator("timestamp")
     @classmethod
-    def as_site_time(cls, value: datetime) -> datetime:
+    def check_time(cls, value: datetime) -> datetime:
         # The model uses both the UTC offset and the LOCAL wall clock for physics.
         if not 1900 <= value.year <= 2100:
             raise ValueError("Provide a timestamp in 1900–2100")
-        return value.astimezone(SITE_ZONE)
+        return value
 
     @property
     def method(self) -> str:
@@ -86,12 +89,15 @@ class Batch(SnapshotInput):
 
 class RoadBatch(SnapshotInput):
     model_config = ConfigDict(json_schema_extra={"examples": [ROAD_EXAMPLE]})
-    mean_summer_is_air_temperature: bool = Field(
-        default=False,
-        strict=True,
-        description="Confirm Mean_Summer is air temperature (°C), not land surface temperature.",
-    )
     roads: list[Road] = Field(min_length=1, max_length=MAX_POINTS)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_flag(cls, data):
+        # Older callers may explicitly confirm that the DB column contains air temperature.
+        if isinstance(data, dict) and data.get("mean_summer_is_air_temperature") is True:
+            return {k: v for k, v in data.items() if k != "mean_summer_is_air_temperature"}
+        return data
 
 
 class Reading(Sensor):
@@ -103,6 +109,7 @@ class Reading(Sensor):
 
 
 class Results(BaseModel):
+    city: str
     mode: str
     timestamp: datetime
     interval_minutes: float
@@ -145,24 +152,65 @@ def _prepare(directory: Path, cache: Path, *, demo: bool = False) -> PointModel:
     )
 
 
+def _discover(data: Path, demo: bool) -> dict[str, tuple[Path, ZoneInfo]]:
+    if demo:
+        return {"athens-demo": (data, ZoneInfo("Europe/Athens"))}
+    sites = {}
+    if (data / "dsm.tif").is_file():
+        sites["default"] = data
+    if data.is_dir():
+        for directory in sorted(data.iterdir()):
+            if directory.is_symlink() or not directory.is_dir() or not (directory / "dsm.tif").is_file():
+                continue
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", directory.name) or directory.name in {"athens-demo", "default"}:
+                raise RuntimeError(f"Invalid or reserved site directory: {directory.name}")
+            sites[directory.name] = directory
+    if not sites:
+        raise RuntimeError(
+            "Missing site-data/<city>/dsm.tif. Use SOLWEIG_DEMO=1 or SOLWEIG_GEOMETRY_ONLY=1 to try the API."
+        )
+    result = {}
+    for key, path in sites.items():
+        tz = path / "timezone.txt"
+        try:
+            zone = ZoneInfo(tz.read_text(encoding="utf-8").strip()) if tz.is_file() else SITE_ZONE
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise RuntimeError(f"Invalid IANA timezone in {tz}") from exc
+        result[key] = (path, zone)
+    return result
+
+
+def _load_site(state, site: str):
+    # Paths come only from the startup registry, never from user-supplied filenames.
+    directory, _ = state.sites[site]
+    state.model = None
+    state.current = None
+    state.model = _prepare(directory, state.cache / site, demo=state.mode == "athens-demo")
+    state.current = site
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.lock = Lock()
+    state = app.state
+    state.lock = Lock()
+    state.model = state.current = None
+    state.sites = {}
+    state.cache = Path(os.getenv("SOLWEIG_CACHE", "/cache"))
     if os.getenv("SOLWEIG_GEOMETRY_ONLY", "0") == "1":
-        app.state.mode = "geometry-only"
-        app.state.model = None
-        yield
-        return
-    demo = os.getenv("SOLWEIG_DEMO", "0") == "1"
-    data = (
-        Path(__file__).resolve().parents[1] / "demos/data/athens" if demo else Path(os.getenv("SOLWEIG_DATA", "/data"))
-    )
-    mode = "athens-demo" if demo else "site"
-    cache = Path(os.getenv("SOLWEIG_CACHE", "/cache")) / mode
-    if os.getenv("SOLWEIG_NO_GPU"):
-        solweig.disable_gpu()
-    app.state.mode = mode
-    app.state.model = _prepare(data, cache, demo=demo)
+        state.mode = "geometry-only"
+    else:
+        demo = os.getenv("SOLWEIG_DEMO", "0") == "1"
+        data = (
+            Path(__file__).resolve().parents[1] / "demos/data/athens"
+            if demo
+            else Path(os.getenv("SOLWEIG_DATA", "/data"))
+        )
+        if os.getenv("SOLWEIG_NO_GPU"):
+            solweig.disable_gpu()
+        state.mode = "athens-demo" if demo else "site"
+        state.sites = _discover(data, demo)
+        if len(state.sites) == 1:
+            _load_site(state, next(iter(state.sites)))
     yield
 
 
@@ -179,24 +227,48 @@ async def validation_error(request: Request, exc: RequestValidationError):
 
 
 @contextmanager
-def _exclusive(request: Request):
-    # Rust releases the GIL and the prepared geometry has mutable caches.
-    if request.app.state.model is None:
+def _exclusive(request: Request, batch: SnapshotInput | None = None, city: str | None = None):
+    state = request.app.state
+    if not state.sites:
         raise HTTPException(503, "Geometry-only mode: provide a DSM to run SOLWEIG")
-    lock = request.app.state.lock
+    if batch is not None:
+        city = batch.city
+    if city is None:
+        if len(state.sites) != 1:
+            raise HTTPException(422, "Specify city from GET /v1/cities")
+        city = str(next(iter(state.sites)))
+    if city not in state.sites:
+        raise HTTPException(422, "Unknown city; check GET /v1/cities")
+    if batch is not None:
+        batch.timestamp = batch.timestamp.astimezone(state.sites[city][1])
+    # Rust releases the GIL and the prepared geometry has mutable caches.
+    lock = state.lock
     if not lock.acquire(blocking=False):
         raise HTTPException(503, "Simulation already in progress", headers={"Retry-After": "2"})
     try:
-        yield request.app.state.model
+        if state.current != city:
+            try:
+                _load_site(state, city)
+            except (OSError, RuntimeError, ValueError, solweig.SolweigError) as exc:
+                logging.exception("Cannot prepare site %s", city)
+                raise HTTPException(503, "Cannot prepare site, check raster configuration and logs") from exc
+        yield state.model
     except ObservationError as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:
         lock.release()
 
 
+@app.get("/v1/cities")
+def cities(request: Request):
+    """Available site IDs and local time zones. Each site has a separate DSM cache."""
+    return {"cities": [{"city": key, "timezone": tz.key} for key, (_, tz) in request.app.state.sites.items()]}
+
+
 @app.get("/health")
 def health(request: Request):
-    """The service only becomes ready after surface preparation succeeds."""
+    """For multiple cities the selected surface loads on demand."""
+    current = request.app.state.current
     model = request.app.state.model
     surface = model.surface if model is not None else None
     return {
@@ -205,7 +277,8 @@ def health(request: Request):
         "solweig": solweig.__version__,
         "shape": surface.dsm.shape if surface else None,
         "pixel_size_m": surface.pixel_size if surface else None,
-        "timezone": SITE_ZONE.key,
+        "city": current,
+        "timezone": request.app.state.sites[current][1].key if current else None,
         "max_points": MAX_POINTS,
     }
 
@@ -227,9 +300,10 @@ def _simulate(model: PointModel, batch: Batch, with_grid: bool):
 @app.post("/v1/points")
 def points(batch: Batch, request: Request) -> Results:
     """One result per input point in the original order; no inter-station averaging."""
-    with _exclusive(request) as model:
+    with _exclusive(request, batch) as model:
         snapshot = _simulate(model, batch, with_grid=False)
         return Results(
+            city=request.app.state.current,
             mode=request.app.state.mode,
             timestamp=batch.timestamp,
             interval_minutes=batch.interval_minutes,
@@ -288,16 +362,16 @@ def _geotiff(model: PointModel, grid: np.ndarray, mode: str, batch: Batch | None
 @app.post("/v1/map", response_class=Response, responses=TIFF)
 def thermal_map(batch: Batch, request: Request):
     """Four-band GeoTIFF: nearest Ta/RH, modeled Tmrt and local UTCI."""
-    with _exclusive(request) as model:
+    with _exclusive(request, batch) as model:
         grid = _simulate(model, batch, with_grid=True).grid
         assert grid is not None
         return _geotiff(model, grid, request.app.state.mode, batch)
 
 
 @app.post("/v1/weather", response_class=Response, responses=TIFF)
-def weather(points: Sensors, request: Request):
+def weather(points: Sensors, request: Request, city: str | None = None):
     """Raw station list to a two-band Ta/RH GeoTIFF. No radiation/comfort simulation."""
-    with _exclusive(request) as model:
+    with _exclusive(request, city=city) as model:
         grid = model.weather_grid([p.observation() for p in points])
         return _geotiff(model, grid, request.app.state.mode)
 
@@ -313,7 +387,7 @@ def geometry(
 @app.post("/v1/roads")
 def roads(batch: RoadBatch, request: Request):
     """Length-weighted cell values along each centreline. Returns an ordered GeoJSON FeatureCollection."""
-    with _exclusive(request) as model:
+    with _exclusive(request, batch) as model:
         ref = batch.reference_weather
         solver = SnapshotSolver(
             model.surface,
@@ -323,9 +397,10 @@ def roads(batch: RoadBatch, request: Request):
             batch.interval_minutes,
             (ref.temperature_c, ref.humidity_pct) if ref else None,
         )
-        features = summarize_roads(model, solver, batch.roads, batch.mean_summer_is_air_temperature)
+        features = summarize_roads(model, solver, batch.roads)
         return {
             "type": "FeatureCollection",
+            "city": request.app.state.current,
             "mode": request.app.state.mode,
             "timestamp": batch.timestamp.isoformat(),
             "timestamp_utc": batch.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z"),

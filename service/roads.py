@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from itertools import pairwise
+from typing import Annotated
 
 import numpy as np
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from pyproj import Geod
 from shapely import from_wkt
 from shapely.errors import GEOSException
@@ -23,13 +24,24 @@ class RoadShape(BaseModel):
     OBJECTID: int | str | None = None
     osm_id: int | str | None = None
     name: str | None = None
-    Shape: str = Field(description="WKT LINESTRING (longitude latitude, ...); 2D EPSG:4326")
-    _vertices: list[tuple[float, float]] = PrivateAttr()
+    coordinates: list[
+        tuple[
+            Annotated[float, Field(ge=-180, le=180, strict=True)],
+            Annotated[float, Field(ge=-90, le=90, strict=True)],
+        ]
+    ] = Field(
+        min_length=2,
+        validation_alias=AliasChoices("coordinates", "Shape"),
+        description="Ordered [longitude, latitude] pairs in WGS84. Legacy Shape WKT is also accepted.",
+    )
     _length: float = PrivateAttr()
 
-    @model_validator(mode="after")
-    def parse_line(self):
-        wkt = self.Shape.strip()
+    @field_validator("coordinates", mode="before")
+    @classmethod
+    def from_legacy_wkt(cls, value):
+        if not isinstance(value, str):
+            return value
+        wkt = value.strip()
         if wkt.upper().startswith("SRID=4326;"):
             wkt = wkt[10:].lstrip()
         if not wkt.upper().startswith("LINESTRING"):
@@ -40,10 +52,11 @@ class RoadShape(BaseModel):
             raise ValueError("Invalid Shape WKT") from exc
         if line.geom_type != "LineString" or line.is_empty or line.has_z or getattr(line, "has_m", False):
             raise ValueError("Use a nonempty 2D LINESTRING")
-        self._vertices = list(line.coords)
-        if not all(-180 <= lon <= 180 and -90 <= lat <= 90 for lon, lat in self._vertices):
-            raise ValueError("Expected finite longitude latitude pairs in degrees")
-        lons, lats = zip(*self._vertices, strict=True)
+        return list(line.coords)
+
+    @model_validator(mode="after")
+    def check_length(self):
+        lons, lats = zip(*self.coordinates, strict=True)
         self._length = float(_GEOD.line_length(lons, lats))
         if not math.isfinite(self._length) or self._length <= 0:
             raise ValueError("Line must contain at least two distinct vertices")
@@ -52,33 +65,30 @@ class RoadShape(BaseModel):
     def feature(self) -> dict:
         return {
             "type": "Feature",
-            "geometry": {"type": "LineString", "coordinates": self._vertices},
+            "geometry": {"type": "LineString", "coordinates": self.coordinates},
             "properties": {
-                "OBJECTID": self.OBJECTID,
-                "osm_id": self.osm_id,
-                "name": self.name,
-                "vertex_count": len(self._vertices),
+                **self.model_dump(include={"OBJECTID", "osm_id", "name"}, exclude_none=True),
+                "vertex_count": len(self.coordinates),
                 "length_m": self._length,
             },
         }
 
 
 class Road(RoadShape):
-    temperature_c: float | None = Field(default=None, ge=-100, le=60, strict=True)
-    Mean_Summer: float | None = Field(default=None, strict=True)
-    humidity_pct: float = Field(
-        ge=0, le=100, strict=True, validation_alias=AliasChoices("Mean_humidity", "humidity_pct")
+    temperature: float = Field(
+        ge=-100,
+        le=60,
+        strict=True,
+        description="Air temperature in °C, not land surface temperature",
+        validation_alias=AliasChoices("temperature", "temperature_c", "Mean_Summer"),
     )
-
-    def air_temperature(self, confirmed: bool, index: int) -> float:
-        if self.temperature_c is not None:
-            return self.temperature_c
-        if not confirmed or self.Mean_Summer is None or not -100 <= self.Mean_Summer <= 60:
-            raise ObservationError(
-                f"roads[{index}]: provide temperature_c or confirm Mean_Summer is air temperature in °C "
-                "with mean_summer_is_air_temperature=true; never use surface temperature as air temperature"
-            )
-        return self.Mean_Summer
+    humidity: float = Field(
+        ge=0,
+        le=100,
+        strict=True,
+        description="Relative humidity in %",
+        validation_alias=AliasChoices("humidity", "Mean_humidity", "humidity_pct"),
+    )
 
 
 def _crossings(x: float, y: float, dx: float, dy: float, width: int, height: int):
@@ -122,7 +132,7 @@ def _trace(model: PointModel, road: RoadShape):
     """Run on projected vertices, not a degrees-based length or a centroid."""
     height, width = model.valid.shape
     xy = []
-    for lon, lat in road._vertices:
+    for lon, lat in road.coordinates:
         x, y = model.project(lon, lat)
         if not math.isfinite(x) or not math.isfinite(y):
             raise ObservationError("A vertex cannot be projected to the DSM CRS")
@@ -154,12 +164,12 @@ def _mean(values: np.ndarray, weights: np.ndarray) -> tuple[float | None, float]
     return float(np.dot(values[mask], usable) / length), length
 
 
-def summarize_roads(model: PointModel, solver: SnapshotSolver, roads: Sequence[Road], confirmed: bool) -> list[dict]:
+def summarize_roads(model: PointModel, solver: SnapshotSolver, roads: Sequence[Road]) -> list[dict]:
     """Length-weighted measures per original road. Do not mix intersecting lines."""
     groups: dict[tuple[float, float], list[int]] = {}
     features = []
     for i, road in enumerate(roads):
-        key = (road.air_temperature(confirmed, i), road.humidity_pct)
+        key = (road.temperature, road.humidity)
         groups.setdefault(key, []).append(i)
         features.append(road.feature())
 
@@ -169,8 +179,8 @@ def summarize_roads(model: PointModel, solver: SnapshotSolver, roads: Sequence[R
             total, inside, cells, weights = _trace(model, roads[i])
             p = features[i]["properties"]
             p.update(
-                temperature_c=ta,
-                humidity_pct=rh,
+                temperature=ta,
+                humidity=rh,
                 cell_count=len(cells),
                 coverage_fraction=min(1.0, float(weights.sum()) / total),
                 tmrt_c=None,
