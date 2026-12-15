@@ -1,0 +1,20 @@
+services:
+  api:
+    build:
+      context: .
+      target: api
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SOLWEIG_DEMO: "${SOLWEIG_DEMO:-0}"
+      SOLWEIG_TIMEZONE: "${SOLWEIG_TIMEZONE:-Europe/Athens}"
+      SOLWEIG_GEOMETRY_ONLY: "${SOLWEIG_GEOMETRY_ONLY:-0}"
+      SOLWEIG_MAX_POINTS: "${SOLWEIG_MAX_POINTS:-0}"
+      SOLWEIG_MAX_CELLS: "${SOLWEIG_MAX_CELLS:-1000000}"
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
+    volumes:
+      - ./site-data:/data:ro
+      - solweig-cache:/cache
+
+volumes:
+  solweig-cache:

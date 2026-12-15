@@ -1,0 +1,5 @@
+fastapi==0.141.1
+pydantic==2.13.4
+uvicorn==0.52.1
+scipy==1.17.0
+tzdata>=2025.2

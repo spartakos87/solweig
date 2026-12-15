@@ -1,0 +1,29 @@
+{
+  "timestamp": "2026-07-15T14:00:00+03:00",
+  "interval_minutes": 5,
+  "global_rad_w_m2": 820,
+  "wind_speed_m_s": 2.0,
+  "points": [
+    {
+      "id": "A",
+      "lat": 38.00540925,
+      "lon": 23.73865386,
+      "temperature_c": 32.4,
+      "humidity_pct": 45
+    },
+    {
+      "id": "B",
+      "lat": 38.00432952,
+      "lon": 23.73946642,
+      "temperature_c": 35.1,
+      "humidity_pct": 39
+    },
+    {
+      "id": "C",
+      "lat": 38.00335072,
+      "lon": 23.74109869,
+      "temperature_c": 33.2,
+      "humidity_pct": 51
+    }
+  ]
+}

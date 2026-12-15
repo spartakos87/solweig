@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!pyproject.toml
+!pysrc/
+!pysrc/solweig/
+!pysrc/solweig/**
+!demos/data/athens/DEM.tif
+!demos/data/athens/DSM.tif
+!service/
+!service/*.py
+!service/example.json
+!service/roads-example.json
+!service/requirements*.txt
+**/__pycache__/
+**/*.so
+**/*.pyd
+**/*.pyc
