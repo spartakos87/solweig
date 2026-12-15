@@ -14,7 +14,7 @@ COPY pysrc/solweig/ ./pysrc/solweig/
 RUN cp "$(python -c 'import solweig.rustalgos as r; print(r.__file__)')" pysrc/solweig/
 ENV PYTHONPATH=/app/pysrc
 COPY demos/data/athens/DSM.tif demos/data/athens/DEM.tif ./demos/data/athens/
-COPY service/__init__.py service/main.py service/example.json ./service/
+COPY service/__init__.py service/main.py service/roads.py service/example.json service/roads-example.json ./service/
 RUN python -c "from service.main import app; from solweig import points; assert points.__file__.startswith('/app/pysrc/')"
 
 FROM base AS test

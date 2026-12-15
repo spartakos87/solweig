@@ -6,10 +6,11 @@ import json
 import os
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import rasterio
@@ -17,10 +18,15 @@ import solweig
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 from rasterio.io import MemoryFile
 from rasterio.transform import Affine
-from solweig.points import Observation, ObservationError, PointModel
+from solweig.points import Observation, ObservationError, PointModel, SnapshotSolver
+
+from .roads import Road, RoadShape, summarize_roads
+
+SITE_ZONE = ZoneInfo(os.getenv("SOLWEIG_TIMEZONE", "Europe/Athens"))
+ROAD_EXAMPLE = json.loads(Path(__file__).with_name("roads-example.json").read_text(encoding="utf-8"))
 
 # Zero means no application-level limit. Set a positive cap per deployment.
 MAX_POINTS = int(os.getenv("SOLWEIG_MAX_POINTS", "0")) or None
@@ -51,20 +57,41 @@ class Sensor(Conditions):
 Sensors = Annotated[list[Sensor], Field(min_length=1, max_length=MAX_POINTS, examples=[EXAMPLE["points"]])]
 
 
-class Batch(Input):
-    model_config = ConfigDict(json_schema_extra={"examples": [EXAMPLE]})
-    timestamp: AwareDatetime = Field(description="End of interval, local ISO 8601 date/time with UTC offset")
+class SnapshotInput(Input):
+    timestamp: AwareDatetime = Field(description="End of interval, ISO 8601 timestamp with Z or explicit UTC offset")
     interval_minutes: float = Field(default=1, ge=1, le=1440, strict=True)
     global_rad_w_m2: float = Field(ge=0, le=2000, strict=True, description="Global horizontal irradiance, W/m²")
     wind_speed_m_s: float | None = Field(default=None, ge=0, le=100, strict=True, description="Wind at 10 m; for UTCI")
     reference_weather: Conditions | None = Field(
         default=None, description="Optional fast approximation: one reference Tmrt field, local Ta/RH for UTCI only."
     )
-    points: Sensors
+
+    @field_validator("timestamp")
+    @classmethod
+    def as_site_time(cls, value: datetime) -> datetime:
+        # The model uses both the UTC offset and the LOCAL wall clock for physics.
+        if not 1900 <= value.year <= 2100:
+            raise ValueError("Provide a timestamp in 1900–2100")
+        return value.astimezone(SITE_ZONE)
 
     @property
     def method(self) -> str:
         return "shared_reference" if self.reference_weather is not None else "per_observation"
+
+
+class Batch(SnapshotInput):
+    model_config = ConfigDict(json_schema_extra={"examples": [EXAMPLE]})
+    points: Sensors
+
+
+class RoadBatch(SnapshotInput):
+    model_config = ConfigDict(json_schema_extra={"examples": [ROAD_EXAMPLE]})
+    mean_summer_is_air_temperature: bool = Field(
+        default=False,
+        strict=True,
+        description="Confirm Mean_Summer is air temperature (°C), not land surface temperature.",
+    )
+    roads: list[Road] = Field(min_length=1, max_length=MAX_POINTS)
 
 
 class Reading(Sensor):
@@ -120,6 +147,12 @@ def _prepare(directory: Path, cache: Path, *, demo: bool = False) -> PointModel:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.lock = Lock()
+    if os.getenv("SOLWEIG_GEOMETRY_ONLY", "0") == "1":
+        app.state.mode = "geometry-only"
+        app.state.model = None
+        yield
+        return
     demo = os.getenv("SOLWEIG_DEMO", "0") == "1"
     data = (
         Path(__file__).resolve().parents[1] / "demos/data/athens" if demo else Path(os.getenv("SOLWEIG_DATA", "/data"))
@@ -130,11 +163,10 @@ async def lifespan(app: FastAPI):
         solweig.disable_gpu()
     app.state.mode = mode
     app.state.model = _prepare(data, cache, demo=demo)
-    app.state.lock = Lock()
     yield
 
 
-app = FastAPI(title="SOLWEIG · Station snapshots", version="1.0", lifespan=lifespan)
+app = FastAPI(title="SOLWEIG · Roads and stations", version="1.0", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -149,6 +181,8 @@ async def validation_error(request: Request, exc: RequestValidationError):
 @contextmanager
 def _exclusive(request: Request):
     # Rust releases the GIL and the prepared geometry has mutable caches.
+    if request.app.state.model is None:
+        raise HTTPException(503, "Geometry-only mode: provide a DSM to run SOLWEIG")
     lock = request.app.state.lock
     if not lock.acquire(blocking=False):
         raise HTTPException(503, "Simulation already in progress", headers={"Retry-After": "2"})
@@ -163,13 +197,15 @@ def _exclusive(request: Request):
 @app.get("/health")
 def health(request: Request):
     """The service only becomes ready after surface preparation succeeds."""
-    surface = request.app.state.model.surface
+    model = request.app.state.model
+    surface = model.surface if model is not None else None
     return {
         "status": "ok",
         "mode": request.app.state.mode,
         "solweig": solweig.__version__,
-        "shape": surface.dsm.shape,
-        "pixel_size_m": surface.pixel_size,
+        "shape": surface.dsm.shape if surface else None,
+        "pixel_size_m": surface.pixel_size if surface else None,
+        "timezone": SITE_ZONE.key,
         "max_points": MAX_POINTS,
     }
 
@@ -264,3 +300,40 @@ def weather(points: Sensors, request: Request):
     with _exclusive(request) as model:
         grid = model.weather_grid([p.observation() for p in points])
         return _geotiff(model, grid, request.app.state.mode)
+
+
+@app.post("/v1/roads/geometry")
+def geometry(
+    rows: Annotated[list[RoadShape], Field(min_length=1, max_length=MAX_POINTS, examples=[ROAD_EXAMPLE["roads"]])],
+):
+    """Raw rows to GeoJSON with original vertices and WGS84 geodesic length; no DSM or weather needed."""
+    return {"type": "FeatureCollection", "features": [row.feature() for row in rows]}
+
+
+@app.post("/v1/roads")
+def roads(batch: RoadBatch, request: Request):
+    """Length-weighted cell values along each centreline. Returns an ordered GeoJSON FeatureCollection."""
+    with _exclusive(request) as model:
+        ref = batch.reference_weather
+        solver = SnapshotSolver(
+            model.surface,
+            batch.timestamp,
+            batch.global_rad_w_m2,
+            batch.wind_speed_m_s,
+            batch.interval_minutes,
+            (ref.temperature_c, ref.humidity_pct) if ref else None,
+        )
+        features = summarize_roads(model, solver, batch.roads, batch.mean_summer_is_air_temperature)
+        return {
+            "type": "FeatureCollection",
+            "mode": request.app.state.mode,
+            "timestamp": batch.timestamp.isoformat(),
+            "timestamp_utc": batch.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+            "interval_minutes": batch.interval_minutes,
+            "global_rad_w_m2": batch.global_rad_w_m2,
+            "wind_speed_m_s": batch.wind_speed_m_s,
+            "tmrt_method": batch.method,
+            "reference_weather": ref,
+            "runs": solver.runs,
+            "features": features,
+        }

@@ -1,0 +1,23 @@
+{
+  "timestamp": "2026-07-15T11:00:00Z",
+  "interval_minutes": 5,
+  "global_rad_w_m2": 820,
+  "wind_speed_m_s": 2.0,
+  "mean_summer_is_air_temperature": true,
+  "roads": [
+    {
+      "OBJECTID": 1,
+      "name": "Demo A",
+      "Shape": "LINESTRING (23.73865386 38.00540925, 23.73946642 38.00432952, 23.74109869 38.00335072)",
+      "Mean_Summer": 32.4,
+      "Mean_humidity": 45
+    },
+    {
+      "OBJECTID": 2,
+      "name": "Demo B",
+      "Shape": "LINESTRING (23.73946642 38.00432952, 23.74001 38.00422)",
+      "Mean_Summer": 35.1,
+      "Mean_humidity": 39
+    }
+  ]
+}

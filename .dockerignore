@@ -9,6 +9,7 @@
 !service/
 !service/*.py
 !service/example.json
+!service/roads-example.json
 !service/requirements*.txt
 **/__pycache__/
 **/*.so

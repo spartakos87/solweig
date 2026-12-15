@@ -79,6 +79,85 @@ def _projector(wkt: str):
     return Transformer.from_crs(4326, crs, always_xy=True).transform
 
 
+class SnapshotSolver:
+    """Stateless-in-time radiation runs sharing one geometry and observation time.
+
+    Call tmrt once per distinct station pair, then comfort on the sampled cells.
+    Only an explicitly requested reference raster may be reused across pairs.
+    """
+
+    def __init__(
+        self,
+        surface: SurfaceData,
+        timestamp: datetime,
+        global_rad_w_m2: float,
+        wind_speed_m_s: float | None,
+        interval_minutes: float,
+        reference_weather: tuple[float, float] | None,
+    ):
+        offset = timestamp.utcoffset()
+        if offset is None:
+            raise ObservationError("timestamp needs a UTC offset")
+        _check("global_rad_w_m2", global_rad_w_m2, 0, 2000)
+        _check("interval_minutes", interval_minutes, 1, 1440)
+        if wind_speed_m_s is not None:
+            _check("wind_speed_m_s", wind_speed_m_s, 0, 100)
+        self.surface = surface
+        self.timestamp = timestamp
+        self.radiation = global_rad_w_m2
+        self.wind = wind_speed_m_s
+        self.interval = interval_minutes
+        self.location = Location.from_surface(surface, utc_offset=offset.total_seconds() / 3600)
+        self.runs = 0
+        self.reference = reference_weather
+        self.shared: NDArray[np.floating] | None = None
+        if reference_weather is not None:
+            _check("reference_weather.temperature_c", reference_weather[0], -100, 60)
+            _check("reference_weather.humidity_pct", reference_weather[1], 0, 100)
+
+    def tmrt(self, ta: float, rh: float) -> NDArray[np.floating]:
+        if self.shared is not None:
+            return self.shared
+        if self.reference is not None:
+            ta, rh = self.reference
+        self.runs += 1
+        weather = Weather(
+            datetime=self.timestamp.replace(tzinfo=None),
+            ta=ta,
+            rh=rh,
+            global_rad=self.radiation,
+            ws=self.wind if self.wind is not None else 0.0,
+            timestep_minutes=self.interval,
+        )
+        state = ThermalState.initial(self.surface.dsm.shape)
+        state.timestep_dec = self.interval / 1440
+        # This is the same in-memory solver that calculate() calls for one
+        # tile and one timestep. Avoid writing a summary directory per sensor.
+        grid = _calculate_single(
+            self.surface,
+            self.location,
+            weather,
+            state=state,
+            return_state_copy=False,
+            _requested_outputs={"tmrt"},
+        ).tmrt
+
+        if self.reference is not None:
+            self.shared = grid
+        return grid
+
+    def comfort(self, samples: NDArray[np.floating], ta: float, rh: float) -> NDArray[np.floating]:
+        """Compute UTCI at sampled cells; mask unavailable/out-of-range values."""
+        wind_speed_m_s = self.wind
+        samples[~np.isfinite(samples) | (samples <= -999)] = np.nan
+        utci = np.full_like(samples, np.nan)
+        if wind_speed_m_s is not None and 0.5 <= wind_speed_m_s <= 17 and -50 <= ta <= 50:
+            utci = compute_utci_grid(samples, ta, rh, wind_speed_m_s)
+            utci[(samples - ta < -30) | (samples - ta > 70) | ~np.isfinite(utci)] = np.nan
+
+        return utci
+
+
 class PointModel:
     """One prepared, georeferenced surface. Serialize calls sharing a surface."""
 
@@ -152,48 +231,15 @@ class PointModel:
         Opt in to one shared Tmrt raster by supplying reference_weather=(Ta, RH).
         Then local Ta and RH affect UTCI only; the default uses both for Tmrt too.
         """
-        offset = timestamp.utcoffset()
-        if offset is None:
-            raise ObservationError("timestamp needs a UTC offset")
-        _check("global_rad_w_m2", global_rad_w_m2, 0, 2000)
-        _check("interval_minutes", interval_minutes, 1, 1440)
-        if wind_speed_m_s is not None:
-            _check("wind_speed_m_s", wind_speed_m_s, 0, 100)
+        solver = SnapshotSolver(
+            self.surface, timestamp, global_rad_w_m2, wind_speed_m_s, interval_minutes, reference_weather
+        )
         cells = self._locate(points)
         zone = self._zones(cells) if with_grid else None
         grid = np.full((4, *self.valid.shape), np.nan, dtype=np.float32) if with_grid else None
-        location = Location.from_surface(self.surface, utc_offset=offset.total_seconds() / 3600)
         groups: dict[tuple[float, float], list[int]] = {}
         for i, p in enumerate(points):
             groups.setdefault((p.temperature_c, p.humidity_pct), []).append(i)
-
-        def solve(ta: float, rh: float):
-            weather = Weather(
-                datetime=timestamp.replace(tzinfo=None),
-                ta=ta,
-                rh=rh,
-                global_rad=global_rad_w_m2,
-                ws=wind_speed_m_s if wind_speed_m_s is not None else 0.0,
-                timestep_minutes=interval_minutes,
-            )
-            state = ThermalState.initial(self.valid.shape)
-            state.timestep_dec = interval_minutes / 1440
-            # This is the same in-memory solver that calculate() calls for one
-            # tile and one timestep. Avoid writing a summary directory per sensor.
-            return _calculate_single(
-                self.surface,
-                location,
-                weather,
-                state=state,
-                return_state_copy=False,
-                _requested_outputs={"tmrt"},
-            ).tmrt
-
-        shared = None
-        if reference_weather is not None:
-            _check("reference_weather.temperature_c", reference_weather[0], -100, 60)
-            _check("reference_weather.humidity_pct", reference_weather[1], 0, 100)
-            shared = solve(*reference_weather)
 
         # Partition valid cells once. A per-group full-grid mask becomes
         # expensive when thousands of stations share a single reference run.
@@ -209,17 +255,13 @@ class PointModel:
 
         results: dict[int, PointResult] = {}
         for k, ((ta, rh), indices) in enumerate(groups.items()):
-            tmrt = shared if shared is not None else solve(ta, rh)
+            tmrt = solver.tmrt(ta, rh)
             if partitions is None:
                 rows, cols = zip(*(cells[i] for i in indices), strict=True)
                 samples = tmrt[rows, cols].reshape(1, -1)
             else:
                 samples = tmrt.ravel()[partitions[k]].reshape(1, -1)
-            samples[~np.isfinite(samples) | (samples <= -999)] = np.nan
-            utci = np.full_like(samples, np.nan)
-            if wind_speed_m_s is not None and 0.5 <= wind_speed_m_s <= 17 and -50 <= ta <= 50:
-                utci = compute_utci_grid(samples, ta, rh, wind_speed_m_s)
-                utci[(samples - ta < -30) | (samples - ta > 70) | ~np.isfinite(utci)] = np.nan
+            utci = solver.comfort(samples, ta, rh)
 
             if grid is not None and partitions is not None:
                 sel = partitions[k]
@@ -240,4 +282,4 @@ class PointModel:
                     results[i] = PointResult(row, col, t, None, status)
                 else:
                     results[i] = PointResult(row, col, t, u, "ok")
-        return Snapshot([results[i] for i in range(len(points))], 1 if shared is not None else len(groups), grid)
+        return Snapshot([results[i] for i in range(len(points))], solver.runs, grid)

@@ -1,5 +1,130 @@
 # SOLWEIG
 
+## Docker & REST API
+
+**Οδηγίες για το fork `spartakos87/solweig`** · [JSON δρόμων](service/roads-example.json) · [JSON σημείων](service/example.json) · [Παράμετροι και μονάδες](#units-and-time)
+
+Η υπηρεσία FastAPI διαβάζει γραμμές δρόμων WKT ή μεμονωμένα σημεία. Δεν απαιτείται σταθερός αριθμός εγγραφών. Για παράδειγμα, ένα αίτημα μπορεί να έχει 14.000 δρόμους και το επόμενο 18.500. Δεν χρειάζεται να χωρίσεις τις γραμμές σε κορυφές.
+
+### Εκκίνηση με Docker Compose
+
+Χρειάζεσαι Git και Docker με Compose v2 (π.χ. Docker Desktop σε macOS/Windows). Οι παρακάτω εντολές είναι για Terminal σε Mac ή Linux. Το `pip install solweig` μόνο του **δεν** εγκαθιστά αυτό το API.
+
+```bash
+git clone --depth 1 --branch feature/multipoint-fastapi https://github.com/spartakos87/solweig.git
+cd solweig
+mkdir -p site-data
+SOLWEIG_DEMO=1 docker compose up --build -d
+docker compose logs -f api
+```
+
+Αν έχεις ήδη το repository: `git fetch origin`, `git switch feature/multipoint-fastapi`, `git pull --ff-only`. Σε PowerShell εκτέλεσε `$env:SOLWEIG_DEMO="1"` και μετά `docker compose up --build -d`. Για επαναφορά σε πραγματικά δεδομένα βάλε `$env:SOLWEIG_DEMO="0"`.
+
+Περίμενε το `Application startup complete`. Η πρώτη εκκίνηση προετοιμάζει σκιάσεις και γεωμετρία. Με Ctrl+C σταματάς την παρακολούθηση των logs, όχι την υπηρεσία.
+
+- **REST API:** <http://127.0.0.1:8000> · **Swagger / Try it out:** <http://127.0.0.1:8000/docs> · [OpenAPI JSON](http://127.0.0.1:8000/openapi.json).
+- **Έλεγχος:** `curl -fsS http://127.0.0.1:8000/health`. Στο demo αναμένεις `mode: athens-demo`, `shape: [400, 400]`, `pixel_size_m: 1.0`. Το `/` δεν είναι σελίδα εφαρμογής.
+- **Τερματισμός:** `docker compose down`. Ο τόμος προεπεξεργασίας παραμένει. Το Compose εκθέτει την υπηρεσία μόνο τοπικά, χωρίς authentication. Δεν εγκαθιστά δημόσιο server.
+
+### Πρώτο αίτημα με δρόμους
+
+Το έτοιμο αρχείο περιέχει δύο ενδεικτικές γραμμές εντός του δείγματος. Στείλε το από τον ριζικό φάκελο του repository:
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/roads \
+  -H 'Content-Type: application/json' \
+  --data-binary @service/roads-example.json -o result.geojson
+```
+
+Άνοιξε το `result.geojson` στο QGIS ή διάβασέ το ως JSON. Στο Swagger επίλεξε **POST /v1/roads → Try it out → Execute**. Παράδειγμα σώματος για έναν δρόμο:
+
+```json
+{
+  "timestamp": "2026-07-15T11:00:00Z",
+  "interval_minutes": 5,
+  "global_rad_w_m2": 820,
+  "wind_speed_m_s": 2.0,
+  "mean_summer_is_air_temperature": true,
+  "roads": [
+    {
+      "OBJECTID": 1,
+      "name": "Demo A",
+      "Shape": "LINESTRING (23.73865386 38.00540925, 23.73946642 38.00432952, 23.74109869 38.00335072)",
+      "Mean_Summer": 32.4,
+      "Mean_humidity": 45
+    }
+  ]
+}
+```
+
+Το `Shape` είναι **μία γραμμή ανά εγγραφή**, όχι τρεις αισθητήρες. Χρησιμοποίησε δισδιάστατο WKT `LINESTRING (lon lat, lon lat, ...)` σε **WGS84 / EPSG:4326**, με τουλάχιστον δύο διαφορετικές κορυφές. Επιτρέπεται και πρόθεμα `SRID=4326;`. Τα `OBJECTID`, `osm_id`, `name` είναι προαιρετικά. Άλλες στήλες όπως `Mean_aqi`, `Mean_slope`, `Shape_Length` αγνοούνται. Στο JSON γράφουμε `null`, όχι `None`.
+
+### Units and time
+
+| Πεδίο | Μονάδες και χρήση |
+| --- | --- |
+| `timestamp` | Τέλος διαστήματος, ISO 8601 με `Z` (UTC) ή ρητή διαφορά από UTC. Χωρίς ζώνη: HTTP 422. |
+| `interval_minutes` | Διάρκεια μέτρησης σε λεπτά, 1–1440, προεπιλογή 1. Η θέση του ήλιου υπολογίζεται στο μέσο του διαστήματος. |
+| `global_rad_w_m2` | Ολική ηλιακή ακτινοβολία σε οριζόντιο επίπεδο (GHI), **W/m²**, όχι Wh/m². Απαιτείται για το SOLWEIG. |
+| `wind_speed_m_s` | Ταχύτητα ανέμου στα 10 m, **m/s**. Χωρίς άνεμο επιστρέφεται Tmrt αλλά όχι UTCI. |
+| `temperature_c` ή `Mean_Summer` | Θερμοκρασία **αέρα** σε °C. Προτιμάται το `temperature_c`. Το `Mean_Summer` χρησιμοποιείται μόνο αν δηλώσεις `mean_summer_is_air_temperature: true`. |
+| `Mean_humidity` ή `humidity_pct` | Σχετική υγρασία σε %, 0–100. Το 55% γράφεται `55`, όχι `0.55`. |
+| `length_m`, `tmrt_c`, `utci_c` | Γεωδαιτικό μήκος σε m, μέση θερμοκρασία ακτινοβολίας σε °C, UTCI σε °C. |
+
+**Ώρα:** Το `2026-07-15T11:00:00Z` αντιστοιχεί στο `2026-07-15T14:00:00+03:00` στην Αθήνα. Τον χειμώνα, `2026-01-15T11:00:00Z` σημαίνει `2026-01-15T13:00:00+02:00`. Η υπηρεσία μετατρέπει τη χρονική στιγμή σε `Europe/Athens` πριν καλέσει το μοντέλο. Στο πρώτο παράδειγμα με διάστημα 5 λεπτών, χρησιμοποιεί θέση ήλιου στις 13:57:30 τοπική ώρα. Στείλε ξεχωριστό αίτημα ανά χρονικό διάστημα.
+
+**Προσοχή στις μετρήσεις:** Αν το `Mean_Summer` είναι δορυφορική θερμοκρασία επιφάνειας (LST) ή θερμοκρασία ασφάλτου, **μην** το δηλώσεις ως θερμοκρασία αέρα. Δώσε πραγματικό `temperature_c`. Οι εποχικοί μέσοι όροι αέρα/υγρασίας με καιρό μιας συγκεκριμένης ώρας περιγράφουν υποθετικό σενάριο, όχι παρατήρηση εκείνης της ώρας.
+
+### Μόνο έλεγχος Shape, χωρίς DSM
+
+```bash
+SOLWEIG_GEOMETRY_ONLY=1 docker compose up --build -d
+curl -fsS http://127.0.0.1:8000/v1/roads/geometry \
+  -H 'Content-Type: application/json' \
+  -d '[{"OBJECTID":1,"Shape":"LINESTRING (23.73865 38.00540, 23.73946 38.00432, 23.74109 38.00335)"}]'
+```
+
+Το endpoint δέχεται **απευθείας λίστα** εγγραφών και επιστρέφει GeoJSON με τις αρχικές κορυφές, πλήθος κορυφών και μήκος. Λειτουργεί και με ενεργό μοντέλο. Στο `geometry-only` οι προσομοιώσεις επιστρέφουν 503.
+
+### Πραγματική περιοχή αντί για demo
+
+Το δείγμα `demos/data/athens` καλύπτει **μόνο 400 × 400 m**, όχι ολόκληρη την Αθήνα. Χρησιμοποιεί τα DSM/DEM του [αρχικού παραδείγματος](demos/athens-demo.py), όχι πραγματικές μετρήσεις καιρού. Βάλε τα δικά σου GeoTIFF στον φάκελο `site-data/`:
+
+- `dsm.tif` (υποχρεωτικό): απόλυτα υψόμετρα εδάφους και κτιρίων σε m. Χρειάζεται και περιθώριο γύρω από τους δρόμους για σκιάσεις.
+- `dem.tif` (συνιστάται): υψόμετρο γυμνού εδάφους σε m. Προαιρετικά `cdsm.tif`, `tdsm.tif` (σχετικά ύψη βλάστησης σε m), `land_cover.tif` (κλάσεις SOLWEIG).
+- Ίδιο προβολικό CRS σε μέτρα, π.χ. ΕΓΣΑ87 / EPSG:2100, τετράγωνα pixel, βορράς επάνω. Το WKT του αιτήματος παραμένει **EPSG:4326**. Το API δεν διαβάζει απευθείας τη βάση σου.
+
+```bash
+SOLWEIG_DEMO=0 SOLWEIG_GEOMETRY_ONLY=0 docker compose up --build -d
+docker compose logs -f api
+```
+
+Έλεγξε ότι το `/health` δείχνει `mode: site`. Η υπηρεσία προετοιμάζει μία περιοχή στη μνήμη. Το `SOLWEIG_MAX_CELLS` έχει προεπιλογή 1.000.000 κελιά ανά αρχείο, **όχι** ανά αριθμό δρόμων. Για μεγαλύτερες περιοχές χώρισε τα raster με περιθώριο ή αύξησε το όριο μόνο αν επαρκεί η RAM. Δεν γίνεται αυτόματη συνένωση διαφορετικών DSM.
+
+### Ερμηνεία αποτελεσμάτων και μεγάλες λίστες
+
+Το `POST /v1/roads` επιστρέφει GeoJSON FeatureCollection στην αρχική σειρά. Το μοντέλο υπολογίζει τιμές στα κελιά που διασχίζει η γραμμή. Για κάθε τμήμα του δρόμου, οι μέσοι όροι Tmrt/UTCI σταθμίζονται με το μήκος μέσα στο κάθε κελί. Υπολογίζεται πρώτα το UTCI ανά κελί και έπειτα ο μέσος όρος. Η γραμμή είναι άξονας δρόμου, όχι πολυγωνική επιφάνεια ή ξεχωριστά πεζοδρόμια.
+
+- `coverage_fraction`, `tmrt_fraction`, `utci_fraction`: ποσοστά κάλυψης του μήκους ως κλάσματα 0–1. `partial` σημαίνει ότι ο μέσος αφορά μόνο το διαθέσιμο τμήμα. `outside_dsm` ή `nodata` σημαίνουν ότι δεν υπάρχει έγκυρο αποτέλεσμα. Οι τιμές που λείπουν είναι `null`.
+- **Προεπιλογή:** μία ανεξάρτητη εκτέλεση ολόκληρου του raster ανά διαφορετικό ζεύγος θερμοκρασίας/υγρασίας με κάλυψη. Δεν μεταφέρεται θερμική κατάσταση μεταξύ γραμμών ή αιτημάτων. Με 14.000 διαφορετικά ζεύγη μπορεί να χρειαστούν 14.000 εκτελέσεις.
+- **Προαιρετική προσέγγιση για μεγάλες λίστες:** πρόσθεσε στο ίδιο επίπεδο με το `roads` το `"reference_weather": {"temperature_c": 32, "humidity_pct": 45}`. Έτσι γίνεται μία εκτέλεση Tmrt με κοινές συνθήκες αναφοράς. Οι τοπικές τιμές επηρεάζουν **μόνο το UTCI**, όχι το Tmrt. Έλεγξε `tmrt_method` και `runs` στην απόκριση.
+- Χωρίς περιορισμό εγγραφών από προεπιλογή (`SOLWEIG_MAX_POINTS=0`). Θετική τιμή θέτει όριο ανά αίτημα. Ισχύουν η διαθέσιμη μνήμη και τα χρονικά όρια του client. Για πολλές διαφορετικές τιμές χώρισε τη λίστα δρόμων σε παρτίδες. Ο server εκτελεί μία προσομοίωση κάθε φορά: σε 503 με `Retry-After` περίμενε και ξαναδοκίμασε. Σε 422 έλεγξε το `detail`.
+- Το `SOLWEIG_TIMEZONE` ορίζει τη ζώνη της περιοχής. Το `RAYON_NUM_THREADS` ορίζει τα νήματα CPU (Compose: 4). Η εικόνα χρησιμοποιεί την Python του fork και το μεταγλωττισμένο Rust extension της αντίστοιχης έκδοσης στο PyPI. Δεν αναμεταγλωττίζει τοπικές αλλαγές της Rust.
+
+### Άλλα endpoints και tests
+
+| Endpoint | Σώμα / αποτέλεσμα |
+| --- | --- |
+| `POST /v1/points` | [JSON](service/example.json) με `points` αντί για `roads`. Επιστρέφει Tmrt/UTCI ανά σημείο. |
+| `POST /v1/weather` | Μόνο η λίστα σημείων: `[{"lat":38.00540925,"lon":23.73865386,"temperature_c":32.4,"humidity_pct":45}]`. GeoTIFF θερμοκρασίας/υγρασίας, χωρίς SOLWEIG. |
+| `POST /v1/map` | Ίδιο σώμα με `/v1/points`. GeoTIFF με 4 ζώνες: Ta, RH, Tmrt, UTCI. |
+
+Τα δύο GeoTIFF χρησιμοποιούν τον πλησιέστερο αισθητήρα ανά κελί και χρειάζονται διαφορετικά pixel εισόδου. Δεν αποτελούν ενιαία φυσική προσομοίωση χωρικά μεταβαλλόμενου καιρού.
+
+Για ελέγχους μέσα στην εικόνα: `docker build --target test -t solweig-api-test .`. Οι αρχικές οδηγίες της βιβλιοθήκης ακολουθούν παρακάτω.
+
+---
+
 **Map how hot it _feels_ across a city — pixel by pixel.**
 
 SOLWEIG computes **Mean Radiant Temperature (Tmrt)** and thermal comfort indices (**UTCI**, **PET**) for urban environments. Give it a building height model and weather data, and it produces high-resolution maps showing where people experience heat stress — and where trees, shade, and cool surfaces make a difference.
